@@ -220,6 +220,7 @@ class AICG3DMediaStage(io.ComfyNode):
 
         char_images, scene_images = [], []
         char_names, scene_names = [], []
+        char_slots, scene_slots = [], []
         for i in range(1, TOTAL_SLOTS + 1):
             name = p.get("image_%d" % i, "none")
             if not name or name == "none":
@@ -228,9 +229,11 @@ class AICG3DMediaStage(io.ComfyNode):
             if scene_idx == i:
                 scene_images.append(img)
                 scene_names.append(name)
+                scene_slots.append(i)
             else:
                 char_images.append(img)
                 char_names.append(name)
+                char_slots.append(i)
 
         src = p.get("source_video", "none")
         frames = None
@@ -362,6 +365,8 @@ class AICG3DMediaStage(io.ComfyNode):
             "scene_images": scene_images,
             "char_names": char_names,
             "scene_names": scene_names,
+            "char_slots": char_slots,
+            "scene_slots": scene_slots,
             "audio": audio,
             "audio_full": audio_full,
             "segments": seg_plan,

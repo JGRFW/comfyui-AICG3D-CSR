@@ -34,26 +34,26 @@ TRAINED_MAX_FRAMES = 362
 # ---------------------------------------------------------------------------
 # 默认模型（全部是这台机器上真实存在的文件；找不到时按关键字回退）
 # ---------------------------------------------------------------------------
+# LoRA 槽位默认留空：插件不预设、不推荐任何第三方权重，用哪个由使用者
+# 按自己手上的授权文件决定。已有工作流保存过的取值不受影响。
 DEFAULTS = {
     "base_model": "MiniMax\\DasiwaMinimaxH3_V4_int8文戏  对话  情绪特写  中等动态叙事.safetensors",
     "text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
     "video_vae": "minimax_h3_lynnreal_light_vae_int8_convrot.safetensors",
     "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
-    "lora_1": "minimax\\minimax_h3_turbo_v4_step600_ema_DasiwaREF2VAHybridV1_0_curveproj1025_compat_v001.safetensors",
-    "lora_2": "minimax\\h3_character_swap_v1.5角色替换.safetensors",
-    "lora_3": "minimax\\Motion_Repair_V2.safetensors",
+    "lora_1": "none",
+    "lora_2": "none",
+    "lora_3": "none",
     "lora_4": "none",
 }
 
-# 关键字回退：文件名（含中文名/空格）万一有出入，也能自动挑到同类文件
+# 关键字回退：只用于基础模型文件（不含 LoRA）。文件名（含中文名/空格）万一
+# 有出入，也能自动挑到同类文件；回退时会打印实际选中的文件名。
 KEYWORDS = {
     "base_model": ("diffusion_models", ["Dasiwa", "V4"]),
     "text_encoder": ("text_encoders", ["qwen3vl", "minimax"]),
     "video_vae": ("vae", ["minimax", "vae", "int8"]),
     "audio_vae": ("vae", ["minimax", "audio_vae"]),
-    "lora_1": ("loras", ["turbo", "step600"]),
-    "lora_2": ("loras", ["character_swap", "v1.5"]),
-    "lora_3": ("loras", ["Motion_Repair", "V2"]),
 }
 
 
@@ -65,9 +65,9 @@ def model_list(folder):
 
 
 def pick(key):
-    """返回默认模型文件名；精确名不存在时按关键字模糊匹配。"""
+    """返回默认模型文件名；精确名不存在时按关键字回退，并打印实际选中项。"""
     exact = DEFAULTS.get(key, "")
-    if key == "lora_4" or key not in KEYWORDS:
+    if key not in KEYWORDS:
         return exact
     folder, kws = KEYWORDS[key]
     names = model_list(folder)
@@ -76,7 +76,10 @@ def pick(key):
     for n in names:
         low = n.lower()
         if all(k.lower() in low for k in kws):
+            print("[AICG3D-CSR] 默认文件不存在，按关键字回退：%s -> %s（可在节点里手动改）" % (
+                exact or key, n))
             return n
+    print("[AICG3D-CSR] 默认文件不存在且没有匹配项：%s（请在节点里手动选择）" % (exact or key))
     return exact
 
 

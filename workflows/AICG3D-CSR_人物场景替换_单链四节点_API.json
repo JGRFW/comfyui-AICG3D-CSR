@@ -62,9 +62,10 @@
     "class_type": "AICG3DPromptStage",
     "inputs": {
       "mode": "换人+换场景",
-      "prompt_mode": "自动模板(推荐)",
+      "prompt_mode": "自动模板(不推荐)",
       "prompt": "Replace the person in <Video 1> with the character shown in <Picture 1>. Keep the new character's face, hair and clothing identical to <Picture 1> in every frame. Move the whole scene into the environment of <Picture 2>. Preserve the action, timing, camera movement and framing of <Video 1>. No flicker, no identity drift.",
       "prompt_extra": "",
+      "time_slots": "",
       "guide_frame": "不使用引导帧",
       "audio_mode": "保留源音轨(推荐)",
       "ref_image_size": "match",
@@ -79,7 +80,8 @@
         "2",
         0
       ],
-      "prompt_style": "六段式(质量优先·建议16步)"
+      "show_settings": false,
+      "prompt_style": "AICG3D换人换景提示词格式"
     },
     "_meta": {
       "title": "③ 提示词·参考绑定·生成设置"

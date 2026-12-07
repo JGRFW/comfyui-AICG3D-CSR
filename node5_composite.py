@@ -4,9 +4,16 @@
 为什么需要这个节点（同种子五组实测结论，2026-11-30）：
   H3 ref2va 的 <Video 1> 参考携带完整外观（含环境），124 帧原环境的 token 权重
   碾压任何单张场景图——实测换措辞/步数/参考尺寸/去掉干扰参考共四种组合，
-  环境迁移全部失败。所以"只换场景"不走生成路线，走抠像合成路线：
+  环境迁移全部失败。所以「只换场景」不走生成路线，走抠像合成路线：
   前景成片（人物正确，来自 ①→④ 链或任意视频）→ 人形抠像 → 合成到场景图上
   → 边缘羽化 + 光晕融合 + 接触阴影 → 输出带音轨的成片。
+
+抠像来源（2026-12 重构）：
+  1. 离线主体先验抠像（原创实现，见 _matte_offline）：逐帧矩形先验 GrabCut，
+     不下载任何权重、不联网、不读模型目录里的 .py，固定机位单人素材可直接用；
+  2. 可选的 rembg 分割模型（u2net / isnet 系列），首次使用会由 rembg 自行
+     下载约 170MB 权重，权重许可由使用者自行确认。
+  本节点不加载、不执行任何来自模型目录的 Python 文件。
 """
 import os
 import time
@@ -21,15 +28,16 @@ from comfy_api.latest import io, InputImpl, Types
 
 from .common import StageTimer, report_progress
 
+# 顺序即下拉顺序；第一项是默认值
 MATTE_MODELS = [
-    "BiRefNet-RMBG2.0(高精度·推荐)",
-    "u2net_human_seg(人形·快)",
-    "isnet-anime(动漫二次元)",
-    "isnet-general-use(通用)",
-    "u2net(通用·含物品)",
+    "离线抠像(原创·无需下载·推荐)",
+    "u2net_human_seg(人形·需下载·快)",
+    "isnet-anime(动漫二次元·需下载)",
+    "isnet-general-use(通用·需下载)",
+    "u2net(通用·含物品·需下载)",
 ]
 _MODEL_KEYS = {
-    MATTE_MODELS[0]: "birefnet",
+    MATTE_MODELS[0]: "bgsub",
     MATTE_MODELS[1]: "u2net_human_seg",
     MATTE_MODELS[2]: "isnet-anime",
     MATTE_MODELS[3]: "isnet-general-use",
@@ -37,79 +45,100 @@ _MODEL_KEYS = {
 }
 
 _REMBG_SESSIONS = {}
-_BIREFNET_STATE = {"model": None, "device": None, "transform": None}
 
 
-def _get_rembg_session(key):
+def _rembg_session(key):
     if key not in _REMBG_SESSIONS:
         from rembg import new_session
         try:
-            _REMBG_SESSIONS[key] = new_session(key, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            _REMBG_SESSIONS[key] = new_session(
+                key, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
         except TypeError:
             _REMBG_SESSIONS[key] = new_session(key)
     return _REMBG_SESSIONS[key]
 
 
-def _get_birefnet():
-    """加载本地缓存的 RMBG-2.0 (BiRefNet)：models/RMBG/RMBG-2.0/。"""
-    if _BIREFNET_STATE["model"] is not None:
-        return _BIREFNET_STATE
-    import importlib.util
-    import sys
-    from safetensors.torch import load_file
-    from torchvision import transforms as T
-    base = os.path.join(folder_paths.models_dir, "RMBG", "RMBG-2.0")
-    config_path = os.path.join(base, "BiRefNet_config.py")
-    model_path = os.path.join(base, "birefnet.py")
-    weights_path = os.path.join(base, "model.safetensors")
-    for f in (config_path, model_path, weights_path):
-        if not os.path.exists(f):
-            raise RuntimeError("BiRefNet RMBG-2.0 模型文件缺失（%s）。请改用 u2net_human_seg，"
-                               "或把 RMBG-2.0 模型放到 models/RMBG/RMBG-2.0/。" % base)
-    spec = importlib.util.spec_from_file_location("BiRefNet_config_csr", config_path)
-    cfg = importlib.util.module_from_spec(spec)
-    sys.modules["BiRefNet_config_csr"] = cfg
-    spec.loader.exec_module(cfg)
-    spec2 = importlib.util.spec_from_file_location("birefnet_csr", model_path)
-    mod = importlib.util.module_from_spec(spec2)
-    sys.modules["birefnet_csr"] = mod
-    src = open(model_path, "r", encoding="utf-8").read().replace("from .BiRefNet_config", "from BiRefNet_config_csr")
-    exec(compile(src, model_path, "exec"), mod.__dict__)
-    model = mod.BiRefNet(cfg.BiRefNetConfig())
-    model.load_state_dict(load_file(weights_path))
-    model.eval()
-    try:
-        torch.set_float32_matmul_precision("high")
-    except Exception:
-        pass
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model.to(device)
-    _BIREFNET_STATE.update(
-        model=model, device=device,
-        transform=T.Compose([
-            T.Resize((1024, 1024), interpolation=T.InterpolationMode.BICUBIC),
-            T.ToTensor(),
-            T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ]),
-    )
-    return _BIREFNET_STATE
-
-
-def _matte_mask(pil_img, model_key):
-    """返回 [0,1] float32 mask（H,W）。"""
-    if model_key == "birefnet":
-        st = _get_birefnet()
-        t = st["transform"](pil_img).unsqueeze(0).to(st["device"]).float()
-        with torch.no_grad():
-            preds = st["model"](t)
-            pred = preds[-1].sigmoid().cpu()[0].squeeze()
-        from torchvision import transforms as T
-        from PIL import Image as _PILImage
-        mask = T.ToPILImage()(pred).resize(pil_img.size, _PILImage.BICUBIC)
-        return np.asarray(mask, np.float32) / 255.0
+def _rembg_mask(pil_img, model_key):
+    """rembg 单帧抠像，返回 [0,1] float32 mask。"""
     from rembg import remove
-    mask = remove(pil_img, session=_get_rembg_session(model_key), only_mask=True)
+    mask = remove(pil_img, session=_rembg_session(model_key), only_mask=True)
     return np.asarray(mask, np.float32) / 255.0
+
+
+# ---------------------------------------------------------------------------
+# 原创离线抠像：时序背景中值 + Lab 色差 + GrabCut 精修
+# ---------------------------------------------------------------------------
+def _component_keep(mask_u8, keep_top=2):
+    """只保留面积最大的若干个连通域，去掉零散噪点。"""
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u8, 8)
+    if num <= 1:
+        return mask_u8
+    order = np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1][:keep_top] + 1
+    out = np.zeros_like(mask_u8)
+    for idx in order:
+        if stats[idx, cv2.CC_STAT_AREA] < 0.001 * mask_u8.size:
+            continue
+        out[labels == idx] = 255
+    return out
+
+
+def _fill_holes(mask_u8):
+    """把前景内部的小洞补上（人物衣服上的暗块、反光点等）。"""
+    h, w = mask_u8.shape[:2]
+    flood = mask_u8.copy()
+    pad = np.zeros((h + 2, w + 2), np.uint8)
+    cv2.floodFill(flood, pad, (0, 0), 255)
+    holes = cv2.bitwise_not(flood)
+    return cv2.bitwise_or(mask_u8, holes)
+
+
+def _grabcut(bgr_small, rect, iters=3):
+    """矩形先验 GrabCut：矩形外判背景，矩形内按颜色模型分离前景。"""
+    h, w = bgr_small.shape[:2]
+    mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
+    bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    cv2.grabCut(bgr_small, mask, rect, bgd, fgd, iters, cv2.GC_INIT_WITH_RECT)
+    return np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+
+
+def _matte_one(rgb_u8, max_side=512):
+    """单帧离线抠像：主体先验 → GrabCut → 闭运算 → 补洞 → 取最大连通域 → 羽化。"""
+    h, w = rgb_u8.shape[:2]
+    scale = min(1.0, float(max_side) / float(max(h, w)))
+    sw, sh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+    small = cv2.resize(rgb_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+    rect = (int(sw * 0.06), int(sh * 0.03), int(sw * 0.88), int(sh * 0.95))
+
+    core = _grabcut(small, rect)
+    core = cv2.morphologyEx(core, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    core = _fill_holes(core)
+    core = _component_keep(core, 1)
+
+    soft = cv2.GaussianBlur(core.astype(np.float32) / 255.0, (0, 0), 2.0)
+    return cv2.resize(np.clip(soft, 0.0, 1.0), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _matte_offline(frames_u8, timer=None):
+    """整段离线抠像（原创实现，无权重、无联网）。
+
+    逐帧在「画面中部矩形」内跑 GrabCut，再闭运算、补洞、只留最大连通域、轻羽化。
+    刻意不用「时间中值背景 + 色差」那条路：人物长期站在画面中部时，中值背景
+    本身就会被人物污染，色差分割会在「刚站过的位置」留下竖条，把旧背景一起
+    抠进来。矩形先验不依赖背景板，全片面积最稳定。
+
+    适用：固定机位的单人镜头。多人、人物很小或镜头运动明显时，请改用 rembg 分割模型。
+    """
+    n = int(frames_u8.shape[0])
+    alphas = np.zeros((n,) + frames_u8.shape[1:3], np.float32)
+    for i in range(n):
+        try:
+            alphas[i] = _matte_one(frames_u8[i])
+        except Exception as exc:
+            print("[AICG3D-CSR] 第 %d 帧离线抠像失败，按全前景处理：%s" % (i + 1, exc))
+            alphas[i] = 1.0
+        if timer is not None and ((i + 1) % 20 == 0 or i + 1 == n):
+            timer.step(90.0 * (i + 1) / max(1, n), "离线抠像 %d/%d 帧" % (i + 1, n))
+    return alphas
 
 
 def _scene_cover(scene_rgb, w, h):
@@ -166,9 +195,10 @@ class AICG3DCompositeStage(io.ComfyNode):
                                tooltip="目标环境图片。按 cover 方式裁切到画布尺寸，不拉伸。"),
                 io.Combo.Input("matte_model", options=MATTE_MODELS, default=MATTE_MODELS[0],
                                display_name="抠像模型",
-                               tooltip="BiRefNet-RMBG2.0：高精度显著性抠像（模型已随包缓存于 models/RMBG/），"
-                                       "特写/边缘最稳，首选。u2net_human_seg：人形分割，速度快。"
-                                       "isnet-anime / isnet-general-use：首次使用会自动下载（约 170MB）。"),
+                               tooltip="离线抠像：原创算法（矩形先验 + GrabCut），固定机位单人镜头首选，"
+                                       "不下载权重、不联网。"
+                                       "u2net_human_seg：人形分割，速度快，首次使用 rembg 会下载约 170MB 权重；"
+                                       "其权重许可请自行确认。isnet 系同理。"),
                 io.Float.Input("scale", default=1.0, min=0.3, max=2.0, step=0.05,
                                display_name="人物缩放",
                                tooltip="前景在场景里的缩放。场景图与原视频构图接近时保持 1.0。"),
@@ -197,6 +227,7 @@ class AICG3DCompositeStage(io.ComfyNode):
                 io.Video.Output(display_name="合成成片"),
                 io.String.Output(display_name="保存路径"),
             ],
+            is_output_node=True,
         )
 
     @classmethod
@@ -216,14 +247,22 @@ class AICG3DCompositeStage(io.ComfyNode):
         scene_f = scene_rgb.astype(np.float32)
 
         # ---- 1. 抠像：逐帧 alpha ----
-        model_key = _MODEL_KEYS.get(str(p.get("matte_model")), "birefnet")
-        alphas = np.zeros((F, H, W), np.float32)
+        model_key = _MODEL_KEYS.get(str(p.get("matte_model")), "bgsub")
         frames_np = (images.numpy() * 255.0).astype(np.uint8)
-        for i in range(F):
-            pil = _np_to_pil(frames_np[i])
-            alphas[i] = _matte_mask(pil, model_key)
-            if (i + 1) % 20 == 0 or i + 1 == F:
-                timer.step(90.0 * (i + 1) / max(1, F), "抠像 %d/%d 帧" % (i + 1, F))
+
+        if model_key == "bgsub":
+            alphas = _matte_offline(frames_np, timer)
+        else:
+            try:
+                alphas = np.zeros((F, H, W), np.float32)
+                for i in range(F):
+                    alphas[i] = _rembg_mask(_np_to_pil(frames_np[i]), model_key)
+                    if (i + 1) % 20 == 0 or i + 1 == F:
+                        timer.step(90.0 * (i + 1) / max(1, F), "抠像 %d/%d 帧" % (i + 1, F))
+            except ImportError as exc:
+                print("[AICG3D-CSR] rembg 不可用（%s），本次改用离线抠像。" % exc)
+                model_key = "bgsub"
+                alphas = _matte_offline(frames_np, timer)
 
         # ---- 2. 时序平滑：奇数窗中值滤波，抑制闪烁 ----
         win = int(p.get("temporal_smooth", 3))

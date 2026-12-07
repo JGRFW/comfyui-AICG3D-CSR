@@ -126,10 +126,10 @@ class AICG3DModelStage(io.ComfyNode):
                                  tooltip="临时停用这个 LoRA（配置保留，随时可再打开）。前端面板里用圆形开关控制。"),
                 io.Float.Input("sigma_shift_video", default=12.0, min=0.0, max=50.0, step=0.5,
                                display_name="视频 sigma 偏移",
-                               tooltip="H3 官方示例常用 12.0。调低更“听话”但细节少，调高更细致但容易糊。"),
+                               tooltip="常用 12.0。调低更“听话”但细节少，调高更细致但容易糊。"),
                 io.Float.Input("sigma_shift_audio", default=3.0, min=0.0, max=50.0, step=0.5,
                                display_name="音频 sigma 偏移",
-                               tooltip="H3 官方示例常用 3.0。"),
+                               tooltip="常用 3.0。"),
             ],
             outputs=[
                 H3_ONEWIRE.Output(display_name="任务数据包"),

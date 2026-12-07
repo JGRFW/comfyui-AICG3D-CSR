@@ -1,0 +1,11 @@
+# 本插件的额外依赖（ComfyUI 本体通常已自带 torch / numpy / Pillow / safetensors）
+# 安装：<ComfyUI 的 python> -m pip install -r requirements.txt
+opencv-python>=4.8
+Pillow>=9.5
+numpy>=1.24
+av>=12.0
+safetensors>=0.4
+
+# 仅在使用节点⑤的第三方分割模型时需要；默认的「背景减除」不需要
+rembg>=2.0.50
+onnxruntime>=1.16

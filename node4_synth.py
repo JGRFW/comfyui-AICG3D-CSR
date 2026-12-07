@@ -123,11 +123,6 @@ class AICG3DSynthStage(io.ComfyNode):
                              tooltip="导出质量，18 接近视觉无损；数值越大文件越小越糊。"),
                 io.String.Input("preset", default="medium", display_name="编码预设", advanced=True,
                                 tooltip="x264 预设：ultrafast/veryfast/faster/fast/medium/slow/slower。"),
-                io.Boolean.Input("live_preview", default=True, display_name="采样实时预览",
-                                 tooltip=("开启后，采样过程中节点下方用**单张大画面循环播放**当前生成的画面"
-                                          "（视频式实时预览，约每 1.2 秒推 10 帧小样，左上角显示步数），"
-                                          "替代原来的多帧横条。预览要用 VAE 解码中间结果，会略微增加总耗时与显存占用；"
-                                          "显存紧张或追求速度时关闭。预览出错时会自动停用，不影响正常出片。")),
                 io.Boolean.Input("save_output", default=True, display_name="保存到 output 目录",
                                  tooltip="关掉则只在内存里产出 VIDEO，由下游节点自己保存。"),
                 io.Boolean.Input("decode_tiled", default=True, display_name="分块解码", advanced=True,
@@ -156,6 +151,12 @@ class AICG3DSynthStage(io.ComfyNode):
                 io.Float.Input("rvsr_detail", default=1.0, min=0.0, max=1.0, step=0.01,
                                display_name="RelayVSR 细节强度", advanced=True,
                                tooltip="1 = 完整模型细节；调低可减弱放大后的锐化感。"),
+                # 实时预览放在最后：紧贴节点下方的预览画面，开关和画面不隔着别的参数
+                io.Boolean.Input("live_preview", default=True, display_name="采样实时预览",
+                                 tooltip=("开启后，采样过程中节点下方用**单张大画面循环播放**当前生成的画面"
+                                          "（视频式实时预览，约每 1.2 秒推 10 帧小样，左上角显示步数），"
+                                          "替代原来的多帧横条。预览要用 VAE 解码中间结果，会略微增加总耗时与显存占用；"
+                                          "显存紧张或追求速度时关闭。预览出错时会自动停用，不影响正常出片。")),
             ],
             outputs=[
                 io.Video.Output(display_name="成片"),
@@ -183,13 +184,7 @@ class AICG3DSynthStage(io.ComfyNode):
         src_frames = bundle.get("frames")   # 源视频帧（用于分段边界硬切判定）
 
         steps = int(bundle["steps"])
-        if (bundle.get("prompt_style") or "").startswith("六段式") and steps < 16:
-            # 质量保护（同种子 A/B 实测）：六段式模板 8 步时开头第一秒保留原人物，
-            # 16 步可从第 0 帧完成替换。平铺模板无此问题。
-            print("[AICG3D-CSR] 质量保护：六段式提示词需要 ≥16 步才能从第 0 帧完成替换"
-                  "（实测 8 步时开头第一秒保留原人物），已从 %d 自动提升到 16；"
-                  "如需 8 步快跑，请把节点③「提示词格式」切换为 平铺(速度优先)。" % steps)
-            steps = 16
+        # 三套 AICG3D 格式均为「描述成片」结构，8 步 euler 已实测可从第 0 帧完成替换，不再需要 16 步保护。
         if n_seg > 1 and steps < 8:
             # 质量保护：分段模式下低步数会让 ref2va 的参考条件欠采样，
             # 场景替换（最弱的信号）最先失守——自动提升到 8 步
@@ -298,10 +293,10 @@ class AICG3DSynthStage(io.ComfyNode):
                 print("[AICG3D-CSR] 采样实时预览出错，本次剩余步骤不再预览（不影响出片）：%s" % exc)
 
         # ---- 逐段采样 + 逐段解码 + 段间链式衔接 ----
-        # 借鉴旧版 CSR 的两层一致性方案：
+        # 本插件自研的两层一致性方案：
         #   ① 生成期衔接：第 2 段起，把上一段生成结果的尾帧（前缀帧数）经 AddGuide
         #      钉进本段开头（原片边界硬切时自动跳过），段的参考视频已带上下文前缀；
-        #   ② 合并期修复：SequenceSeamMatcher 逐段做亮度锁定/开场调色/运动桥接。
+        #   ② 合并期校准：SequenceSeamMatcher 逐段做曝光锁定/开场色调/运动桥接。
         images_list = []
         audio_list = []
         prev_tail = None                 # 上一段保留帧的尾部（画布分辨率，float 0-1）
@@ -318,7 +313,12 @@ class AICG3DSynthStage(io.ComfyNode):
 
             # ---- 段间链式引导：上一段尾帧钉进本段开头（硬切时跳过）----
             hard_cut = False
-            if k > 0 and pre > 0 and prev_tail is not None:
+            if k > 0 and seg.get("slot_cut"):
+                # 按时间段换人：这一段的边界是「换身份」，不能把上一个人的脸/调色钉进来
+                hard_cut = True
+                print("[AICG3D-CSR] 第 %d 段是按时间段换人的身份切换点：跳过尾帧引导与接缝调色，"
+                      "直接按时间点硬切（与用户写的时间表一致）。" % (k + 1))
+            if k > 0 and pre > 0 and prev_tail is not None and not hard_cut:
                 if src_frames is not None and off > 0 and off < int(src_frames.shape[0]):
                     hard_cut = boundary_is_hard_cut(src_frames[off - 1], src_frames[off])
                 if hard_cut:

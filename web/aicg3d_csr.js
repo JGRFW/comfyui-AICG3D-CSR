@@ -106,6 +106,108 @@ function setupMediaStage(nodeType) {
     const videoCap = document.createElement("div");
     videoCap.style.cssText = "font-size:11px;opacity:.85;padding:1px 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none;";
 
+    // ---- 逐帧拖动预览：按原片真实帧率分帧，能精确到零点几秒 ----
+    // 原生 <video> 的进度条只报整数秒，看不出"到底第几秒换的人"，所以自己加一条逐帧滑条。
+    const scrub = document.createElement("div");
+    scrub.style.cssText = "display:none;flex-direction:column;gap:2px;padding:0 1px 2px;";
+    const scrubRange = document.createElement("input");
+    scrubRange.type = "range";
+    scrubRange.min = "0";
+    scrubRange.max = "0";
+    scrubRange.step = "1";
+    scrubRange.value = "0";
+    scrubRange.title = "拖动逐帧预览；点一下滑条后可用 ← / → 键一帧一帧走";
+    scrubRange.style.cssText = "width:100%;margin:0;accent-color:#4a9eff;cursor:pointer;";
+    const scrubRow = document.createElement("div");
+    scrubRow.style.cssText = "display:flex;gap:4px;align-items:center;font-size:11px;flex-wrap:wrap;";
+    const mkSbtn = (label, title) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.style.cssText = "padding:1px 6px;font-size:11px;line-height:1.5;border-radius:4px;border:1px solid #555;background:#2a2a2a;color:#eee;cursor:pointer;";
+      return b;
+    };
+    const bFirst = mkSbtn("⏮", "跳到首帧");
+    const bPrev10 = mkSbtn("◀◀", "后退 10 帧");
+    const bPrev1 = mkSbtn("◀", "后退 1 帧");
+    const bNext1 = mkSbtn("▶", "前进 1 帧");
+    const bNext10 = mkSbtn("▶▶", "前进 10 帧");
+    const bLast = mkSbtn("⏭", "跳到末帧");
+    const scrubText = document.createElement("span");
+    scrubText.style.cssText = "opacity:.9;white-space:nowrap;margin-left:2px;";
+    const bCopy = mkSbtn("复制秒数", "把当前帧的时间（秒，三位小数）复制到剪贴板");
+    scrubRow.append(bFirst, bPrev10, bPrev1, bNext1, bNext10, bLast, scrubText, bCopy);
+    scrub.append(scrubRange, scrubRow);
+
+    let vinfo = null;                 // {fps, frames, duration, width, height}
+    let scrubTimer = 0;
+    let scrubVisible = false;
+    const vfps = () => (vinfo && vinfo.fps > 0 ? vinfo.fps : 30);
+    const vframes = () => (vinfo && vinfo.frames > 0
+      ? vinfo.frames
+      : Math.max(1, Math.round((videoEl.duration || 0) * vfps())));
+
+    function paintScrub() {
+      const want = vinfo && videoEl.duration ? "flex" : "none";
+      if (scrub.style.display !== want) {
+        scrub.style.display = want;
+        scrubVisible = want === "flex";
+        try { resize(); } catch (e) { /* 节点还没就绪时忽略 */ }
+      }
+      if (want === "none") return;
+      const n = vframes();
+      scrubRange.max = String(Math.max(0, n - 1));
+      const idx = Math.min(n - 1, Math.max(0, Math.round((videoEl.currentTime || 0) * vfps())));
+      scrubRange.value = String(idx);
+      scrubText.textContent = "帧 " + (idx + 1) + " / " + n + " ｜ " + (videoEl.currentTime || 0).toFixed(3) + " 秒";
+    }
+    function seekFrame(idx) {
+      const n = vframes();
+      const i = Math.min(Math.max(0, Math.round(idx)), Math.max(0, n - 1));
+      try { videoEl.pause(); } catch (e) { /* 忽略 */ }
+      // 落在帧中间，避免 seek 到帧边界时被浏览器吸附到上一帧
+      videoEl.currentTime = (i + 0.5) / vfps();
+      paintScrub();
+    }
+    async function fetchVideoInfo(name) {
+      vinfo = null;
+      try {
+        const r = await api.fetchApi("/aicg3d_csr/video_meta?name=" + encodeURIComponent(String(name || "")));
+        if (r.ok) {
+          const d = await r.json();
+          if (d && d.ok && d.fps > 0) vinfo = d;
+        }
+      } catch (e) { /* 接口不可用时按 30fps 估算 */ }
+      if (!vinfo) {
+        const dur = (isFinite(videoEl.duration) ? videoEl.duration : 0) || 0;
+        vinfo = { fps: 30, frames: Math.max(1, Math.round(dur * 30)), duration: dur };
+      }
+      updateVideoMeta();
+      paintScrub();
+      resize();
+    }
+    scrubRange.addEventListener("input", () => seekFrame(parseInt(scrubRange.value, 10) || 0));
+    bFirst.addEventListener("click", (e) => { e.stopPropagation(); seekFrame(0); });
+    bLast.addEventListener("click", (e) => { e.stopPropagation(); seekFrame(vframes() - 1); });
+    bPrev1.addEventListener("click", (e) => { e.stopPropagation(); seekFrame((parseInt(scrubRange.value, 10) || 0) - 1); });
+    bNext1.addEventListener("click", (e) => { e.stopPropagation(); seekFrame((parseInt(scrubRange.value, 10) || 0) + 1); });
+    bPrev10.addEventListener("click", (e) => { e.stopPropagation(); seekFrame((parseInt(scrubRange.value, 10) || 0) - 10); });
+    bNext10.addEventListener("click", (e) => { e.stopPropagation(); seekFrame((parseInt(scrubRange.value, 10) || 0) + 10); });
+    bCopy.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const t = (videoEl.currentTime || 0).toFixed(3);
+      try { await navigator.clipboard.writeText(t); } catch (err) { /* 剪贴板不可用就只显示 */ }
+      bCopy.textContent = "已复制 " + t;
+      setTimeout(() => { bCopy.textContent = "复制秒数"; }, 1200);
+    });
+    // 播放/拖动原生进度条时同步读数（节流，避免每帧都重排）
+    const syncScrub = () => {
+      if (scrubTimer) return;
+      scrubTimer = setTimeout(() => { scrubTimer = 0; try { paintScrub(); } catch (e) {} }, 60);
+    };
+    videoEl.addEventListener("timeupdate", syncScrub);
+    videoEl.addEventListener("seeked", syncScrub);
+
     // ---- 九宫格 ----
     const grid = document.createElement("div");
     grid.style.cssText = "display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;width:100%;";
@@ -124,7 +226,7 @@ function setupMediaStage(nodeType) {
     }
     bar.append(btnAdd, btnDel, hint);
 
-    root.append(videoBox, videoCap, grid, bar);
+    root.append(videoBox, videoCap, scrub, grid, bar);
 
     // ---- 分辨率 / 高宽比的尺寸预览行 ----
     const resCap = document.createElement("div");
@@ -234,14 +336,19 @@ function setupMediaStage(nodeType) {
       const vh = videoEl.videoHeight || 0;
       if (!vw || !vh) return false;
       const parts = ["原片规格：" + vw + " × " + vh, "高宽比 " + fmtRatio(vw, vh)];
-      const dur = videoEl.duration;
-      if (isFinite(dur) && dur > 0) parts.push("时长 " + dur.toFixed(1) + " 秒");
+      const dur = (vinfo && vinfo.duration) || videoEl.duration;
+      if (isFinite(dur) && dur > 0) parts.push("时长 " + dur.toFixed(2) + " 秒");
+      if (vinfo) {
+        parts.push("源 " + (Math.round(vinfo.fps * 100) / 100) + " fps / 共 " + vframes() + " 帧");
+        parts.push("逐帧步长 " + (1 / vfps()).toFixed(3) + " 秒");
+      }
       videoCap.textContent = parts.join(" ｜ ");
       videoCap.style.display = "";
       return true;
     }
     videoEl.addEventListener("loadedmetadata", () => {
       if (updateVideoMeta()) resize();
+      paintScrub();
     });
 
     const cells = [];
@@ -360,7 +467,7 @@ function setupMediaStage(nodeType) {
     function layoutHeight() {
       const hasV = !NONE.has(cleanName(getWidget("source_video")?.value ?? ""));
       const rows = Math.max(1, Math.ceil(node.__csr.open / 3));
-      return 8 + (hasV ? 212 : 56) + rows * 120 + 50;
+      return 8 + (hasV ? 212 + (scrubVisible ? 64 : 0) : 56) + rows * 120 + 50;
     }
     widget.computeSize = (width) => [width, layoutHeight()];
 
@@ -416,23 +523,34 @@ function setupMediaStage(nodeType) {
       const hasV = !NONE.has(v);
       if (hasV) {
         const url = viewUrl(v);
-        if (videoEl.dataset.src !== url) {
+        // 只在换了视频文件时重载，避免每次刷新都把播放位置归零、重复请求帧信息
+        const changed = videoEl.dataset.vname !== v;
+        if (changed) {
           videoEl.src = url;
+          videoEl.dataset.vname = v;
           videoEl.dataset.src = url;
+          scrubVisible = false;
+          scrub.style.display = "none";
+          fetchVideoInfo(v);          // 异步取真实帧率/总帧数，取到后自动挂上逐帧滑条
         }
         videoEl.style.display = "block";
         videoHint.style.display = "none";
         videoX.style.display = "block";
         videoBox.style.borderStyle = "solid";
         if (!updateVideoMeta()) videoCap.style.display = "none";
+        if (vinfo) paintScrub();
       } else {
         videoEl.style.display = "none";
         videoEl.removeAttribute("src");
         videoEl.dataset.src = "";
+        videoEl.dataset.vname = "";
         videoHint.style.display = "";
         videoX.style.display = "none";
         videoBox.style.borderStyle = "dashed";
         videoCap.style.display = "none";
+        vinfo = null;
+        scrubVisible = false;
+        scrub.style.display = "none";
       }
       hint.textContent = `已展开 ${node.__csr.open}/${TOTAL_SLOTS} 格（场景槽位：${si ? "图像" + si : "无"}）`;
       saveMedia();
@@ -549,37 +667,185 @@ function setupPromptStage(nodeType) {
         }
       }
 
-      function refresh() {
-        const mode = String(getWidget("mode")?.value ?? "换人+换场景");
-        const pm = String(getWidget("prompt_mode")?.value ?? "自动模板(推荐)");
-        const isAuto = pm.includes("自动模板");
-        // 「自定义提示词」只在自定义方式下有效，其余时候隐藏避免误导
-        const promptW = getWidget("prompt");
-        if (promptW) {
-          promptW.hidden = !isAuto;
-          // 新 API 的多行文本 widget 对 hidden 标记不生效，追加 DOM 级隐藏兜底
+      // 三套格式与替换模式的绑定（与 templates_csr.py 的 STYLE_FOR_MODE 一致）
+      const STYLE_BY_MODE = {
+        "只换人物(保留原场景)": "AICG3D换人提示词格式",
+        "只换场景(保留原人物)": "AICG3D换景提示词格式",
+        "换人+换场景": "AICG3D换人换景提示词格式",
+      };
+
+      // 隐藏/恢复一个 widget（combo 用 hidden + 压高度双保险）
+      function applyHidden(w, hide) {
+        if (!w) return;
+        const want = !!hide;
+        if (w.__csrHidden === want) return;   // 状态没变就别再动，避免前端反复重绘
+        w.__csrHidden = want;
+        w.hidden = want;
+        try {
+          if (want) {
+            if (!w.__csrSize) w.__csrSize = w.computeSize;
+            w.computeSize = () => [0, -4];
+          } else if (w.__csrSize) {
+            w.computeSize = w.__csrSize;
+            delete w.__csrSize;
+          }
+        } catch (e) { /* 忽略 */ }
+      }
+// （旧的 DOM 缩放手柄方案已废弃：新版前端节点是 DOM 渲染，直接给 textarea 开原生 resize 更稳，见下方 taApply）
+      // 提示词框：DOM 渲染模式下按 data-widget-name 定位 textarea，原生右下角可拖动缩放
+      const TA_HEIGHTS = new Map();
+      function taKey(ta) {
+        const n = ta.closest("[data-node-id]");
+        const w = ta.closest("[data-widget-name]");
+        return (n ? n.getAttribute("data-node-id") : "?") + ":" + (w ? w.getAttribute("data-widget-name") : "?");
+      }
+      function taApply() {
+        const tas = document.querySelectorAll("textarea");
+        tas.forEach((ta) => {
+          const wrap = ta.closest("[data-widget-name]");
+          if (!wrap) return;
+          const name = wrap.getAttribute("data-widget-name");
+          if (name !== "prompt" && name !== "prompt_extra" && name !== "time_slots") return;
+          if (ta.dataset.csrResize === "1") return;
+          ta.dataset.csrResize = "1";
+          ta.style.resize = "vertical";
+          ta.style.overflowY = "auto";
+          ta.style.minHeight = (name === "prompt_extra" ? 70 : (name === "time_slots" ? 58 : 90)) + "px";
+          const saved = TA_HEIGHTS.get(taKey(ta));
+          if (saved) ta.style.height = saved + "px";
+          else if (name === "prompt") ta.style.height = "120px";
+          else if (name === "time_slots") ta.style.height = "70px";
           try {
-            const el = promptW.inputEl || promptW.element || (promptW.widget && (promptW.widget.inputEl || promptW.widget.element));
-            if (el && el.style) el.style.display = isAuto ? "" : "none";
+            let last = ta.offsetHeight;
+            const ro = new ResizeObserver(() => {
+              const h = ta.offsetHeight;
+              if (Math.abs(h - last) >= 2) { last = h; TA_HEIGHTS.set(taKey(ta), h); }
+            });
+            ro.observe(ta);
+            ta.__csrRO = ro;
+          } catch (e) { /* 不支持 ResizeObserver 时仍可手动拖一次 */ }
+        });
+      }
+      taApply();
+      let taPending = false;
+      try {
+        const taObs = new MutationObserver(() => {
+          if (taPending) return;
+          taPending = true;
+          setTimeout(() => {
+            taPending = false;
+            try { taApply(); } catch (e) {}
+            try { syncSettingsVisibility(); } catch (e) {}   // 前端重绘后把折叠状态接回去
+          }, 200);
+        });
+        taObs.observe(document.body, { childList: true, subtree: true });
+      } catch (e) { /* 观察失败不影响使用 */ }
+
+      // 新版前端节点是 DOM 渲染：按 data-node-id + data-widget-name 直接控制显隐/高度
+      function domWrap(name) {
+        try {
+          const root = document.querySelector('[data-node-id="' + node.id + '"]');
+          if (!root) return null;
+          return root.querySelector('[data-widget-name="' + name + '"]');
+        } catch (e) { return null; }
+      }
+      function showWidget(name, show) {
+        const el = domWrap(name);
+        if (el && el.style) el.style.display = show ? "" : "none";
+        return !!el;
+      }
+
+      // ---- 生成设置折叠 ----
+      // 「生成设置」是节点第 1 个原生控件（Boolean 开关，见 node3_prompt.py），
+      // 这里只负责按它的值显隐下面这些高级项。绝不再往控件网格里插 DOM —— 那会把整块控件网格挤错位。
+      const SETTINGS_WIDGETS = ["guide_frame", "audio_mode", "ref_image_size", "downscale_source",
+        "upscale_method", "steps", "sampler_name", "scheduler", "denoise", "seed", "control_after_generate"];
+
+      function settingsOpenNow() {
+        const w = getWidget("show_settings");
+        return w ? w.value === true || String(w.value) === "true" : false;
+      }
+
+      function applySettings() {
+        syncSettingsVisibility();
+        resize();
+      }
+      // 只做显隐同步（不重排节点）：DOM 被前端重绘后也要把折叠状态接回去
+      function syncSettingsVisibility() {
+        const open = settingsOpenNow();
+        for (const name of SETTINGS_WIDGETS) {
+          const w = getWidget(name);
+          if (w) applyHidden(w, !open);
+          showWidget(name, open);
+        }
+      }
+      const settingsW = getWidget("show_settings");
+      if (settingsW) {
+        const origSettingsCb = settingsW.callback;
+        settingsW.callback = function (...args) {
+          origSettingsCb?.apply(this, args);
+          applySettings();
+          node.setDirtyCanvas?.(true, true);
+        };
+      }
+      node.__csrSettingsApply = () => { applySettings(); };
+
+      function refresh() {
+        const modeW = getWidget("mode");
+        const styleW = getWidget("prompt_style");
+        const promptW = getWidget("prompt");
+        const extraW = getWidget("prompt_extra");
+        const slotsW = getWidget("time_slots");
+        const pm = String(getWidget("prompt_mode")?.value ?? "自定义提示词(推荐)");
+        const isAuto = pm.includes("自动模板");
+        const slotsRaw = String(slotsW?.value ?? "").replace(/\s+/g, " ").trim();
+
+        // 自动模板：显示 替换模式 / 提示词格式 / 补充提示词，收起自定义提示词
+        // 自定义提示词：收起 替换模式 / 提示词格式 / 补充提示词，只留一个自定义提示词框
+        applyHidden(modeW, !isAuto);
+        applyHidden(styleW, !isAuto);
+        applyHidden(promptW, isAuto);
+        applyHidden(extraW, !isAuto);
+        showWidget("mode", isAuto);
+        showWidget("prompt_style", isAuto);
+        showWidget("prompt", !isAuto);
+        showWidget("prompt_extra", isAuto);
+        if (promptW && !isAuto) {
+          try {
+            const el = promptW.inputEl || promptW.element ||
+              (promptW.widget && (promptW.widget.inputEl || promptW.widget.element));
+            if (el && el.style) el.style.display = "";
           } catch (e) { /* 忽略，不影响其他功能 */ }
         }
 
+        // 格式自动对齐：格式与替换模式不一致时，自动切到匹配的那一套
+        if (isAuto && modeW && styleW) {
+          const want = STYLE_BY_MODE[String(modeW.value)];
+          if (want && String(styleW.value) !== want) styleW.value = want;
+        }
+
+        const mode = String(modeW?.value ?? "换人+换场景");
+        const slotTip = slotsRaw ? " ｜ 按时间段换人：" + slotsRaw : "";
         if (!isAuto) {
-          title.textContent = "提示词：使用下方「自定义提示词」原文 + 「补充提示词」（当前模式：" + mode + "）";
+          title.textContent = "提示词：自定义模式，只用下方「自定义提示词」原文（当前模式：" + mode + "）" + slotTip;
           resize();
           return;
         }
         const info = mediaInfo();
         if (!info) {
-          title.textContent = "自动模板：" + mode + "（未连到节点②，运行时按实际参考数量自动拼英文提示词）";
+          title.textContent = "自动模板：" + mode + " → " + String(styleW?.value ?? "") +
+            "（未连到节点②，运行时按实际参考数量自动拼英文提示词）" + slotTip;
         } else {
-          title.textContent = "自动模板：" + mode + " ｜ 角色/物品 " + info.charCount + " 张 + 场景 " +
-            info.sceneCount + " 张" + (info.hasVideo ? " + 参考视频" : "（无参考视频）");
+          title.textContent = "自动模板：" + mode + " → " + String(styleW?.value ?? "") +
+            " ｜ 角色/物品 " + info.charCount + " 张 + 场景 " +
+            info.sceneCount + " 张" + (info.hasVideo ? " + 参考视频" : "（无参考视频）") + slotTip;
         }
         resize();
       }
 
-      for (const name of ["mode", "prompt_mode"]) {
+      // 提示词框：可自由拖动缩放
+
+      for (const name of ["mode", "prompt_mode", "prompt_style"]) {
         const w = getWidget(name);
         if (w) {
           const orig = w.callback;
@@ -589,29 +855,155 @@ function setupPromptStage(nodeType) {
           };
         }
       }
+      // 时间段表是文本框：输入时防抖刷新状态行，避免每次按键都重排节点
+      const slotsW0 = getWidget("time_slots");
+      if (slotsW0) {
+        const origSlotsCb = slotsW0.callback;
+        let slotsTimer = null;
+        slotsW0.callback = function (...args) {
+          origSlotsCb?.apply(this, args);
+          clearTimeout(slotsTimer);
+          slotsTimer = setTimeout(() => { try { refresh(); } catch (e) {} }, 400);
+        };
+      }
 
       node.__csrPromptRefresh = refresh;
+
+      // 旧存档回填：新版在最前面多了「生成设置」开关，老 widgets_values 会整体错位一位。
+      // 这个前端是先按 widgets_values 填好控件、再走 onConfigure，所以迁移后的数组必须手动回写。
+      const VALUE_ORDER = ["show_settings", "prompt_mode", "mode", "prompt_style", "prompt", "prompt_extra",
+        "guide_frame", "audio_mode", "ref_image_size", "downscale_source", "upscale_method",
+        "steps", "sampler_name", "scheduler", "denoise", "seed"];
+      const CONTROL_VALUES = ["fixed", "randomize", "increment", "decrement"];
+      node.__csrApplyValues = (vals) => {
+        if (!Array.isArray(vals) || !vals.length) return;
+        const TEXT_NAMES = new Set(["prompt", "prompt_extra", "time_slots"]);
+        VALUE_ORDER.forEach((name, i) => {
+          const w = getWidget(name);
+          if (!w || i >= vals.length) return;
+          const v = vals[i];
+          if (name === "show_settings") {
+            w.value = v === true || String(v) === "true";
+          } else if (v === undefined || v === null) {
+            return;
+          } else if (TEXT_NAMES.has(name)) {
+            w.value = String(v);
+          } else if (typeof v === "boolean" || typeof v === "number" || String(v).trim() !== "") {
+            w.value = v;
+          }
+        });
+        // seed 后面紧跟一个 control_after_generate 的值（fixed/randomize…），跳过它再取「按时间段换人」
+        const tw = getWidget("time_slots");
+        if (tw) {
+          let tv;
+          for (let i = VALUE_ORDER.length; i < vals.length; i++) {
+            const s = String(vals[i] ?? "");
+            if (CONTROL_VALUES.includes(s)) continue;
+            tv = vals[i];
+            break;
+          }
+          if (tv !== undefined) tw.value = String(tv);
+        }
+      };
+
+      // 兜底自检：万一前端已经把「错位一格」的值存了下来（每个控件都拿着前一个控件的值），
+      // 这里整体往左挪回一位，别让用户带着错位参数白跑一次。
+      node.__csrRepairShift = () => {
+        if (node.__csrRepaired) return;
+        const MD = ["换人+换场景", "只换人物(保留原场景)", "只换场景(保留原人物)", "只重绘风格与光线"];
+        const pm = getWidget("prompt_mode"), md = getWidget("mode");
+        if (!pm || !md) return;
+        if (/自动模板|自定义提示词/.test(String(pm.value))) { node.__csrRepaired = true; return; }
+        if (!MD.includes(String(md.value))) { node.__csrRepaired = true; return; }
+        const order = VALUE_ORDER.concat(["time_slots"]);
+        for (let i = 0; i < order.length - 1; i++) {
+          const cur = getWidget(order[i]);
+          const nxt = getWidget(order[i + 1]);
+          if (cur && nxt) cur.value = nxt.value;
+        }
+        const lastW = getWidget("time_slots");
+        if (lastW) lastW.value = "";
+        const sw = getWidget("show_settings");
+        if (sw) sw.value = false;
+        node.__csrRepaired = true;
+        console.warn("[AICG3D-CSR] 检测到节点③控件值整体错位一格（旧存档遗留），已自动纠正。");
+        try { refresh(); } catch (e) {}
+      };
+
       refresh();
     } catch (err) {
       console.warn("[AICG3D-CSR] 节点③模板提示初始化失败（节点本身仍可用）：", err);
     }
   };
-
   const origAfter = nodeType.prototype.onAfterConfigure;
   nodeType.prototype.onAfterConfigure = function () {
     origAfter?.apply(this, arguments);
     try {
       this.__csrPromptRefresh?.();
     } catch (e) {}
+    try {
+      this.__csrRepairShift?.();        // 旧存档整体错位一格时自动纠正
+    } catch (e) {}
+    try {
+      this.__csrSettingsApply?.();       // 重新载入工作流后把「生成设置」的折叠状态接回去
+    } catch (e) {}
   };
   // 载入/切换工作流后 widgets 与连线恢复晚于 onNodeCreated，
   // 不重试刷新的话状态行会停留在默认值（显示"换人+换场景（未连到节点②）"误导用户）
   const origConfigure3 = nodeType.prototype.onConfigure;
   nodeType.prototype.onConfigure = function () {
+    // 旧工作流的 widgets_values 是数组，且顺序是 [替换模式, 提示词方式, 提示词格式, ...]；
+    // 本版把「提示词方式」提到了最顶端、最前面还多了「生成设置」开关，这里做一次迁移。
+    let migrated = null;
+    try {
+      const info = arguments[0];
+      const vals = info?.widgets_values;
+      if (Array.isArray(vals) && vals.length >= 3) {
+        migrated = vals.slice();
+        // 「生成设置」布尔开关在最前面：老存档第 0 位不是布尔，就补一个 false，值整体后移一位
+        if (typeof migrated[0] !== "boolean") migrated.unshift(false);
+        const PM = 1, MD = 2, ST = 3;     // 新顺序：开关, 提示词方式, 替换模式, 提示词格式, ...
+        const MODES = ["换人+换场景", "只换人物(保留原场景)", "只换场景(保留原人物)", "只重绘风格与光线"];
+        const LEGACY_RE = /叙事式|六段式|平铺/;   // 旧档里的历史格式名，仅用于兼容折算
+        const isMode = (v) => MODES.includes(v);
+        const isPM = (v) => /自动模板|自定义提示词/.test(String(v ?? ""));
+        if (isMode(migrated[PM]) && isPM(migrated[MD])) {   // 更老的存档：替换模式在前、提示词方式在后
+          const tmp = migrated[PM];
+          migrated[PM] = migrated[MD];
+          migrated[MD] = tmp;
+        }
+        // 「按时间段换人」排在控件列表最后一位：老存档只存前 N 个控件的值，末尾缺项自动取默认值。
+
+        // 提示词方式改名：旧档里存的是「自动模板(推荐)」「自定义提示词」，先就地换成新文案
+        const PM_OLD = { "自动模板(推荐)": "自动模板(不推荐)", "自定义提示词": "自定义提示词(推荐)" };
+        if (PM_OLD[String(migrated[PM])]) migrated[PM] = PM_OLD[String(migrated[PM])];
+        if (LEGACY_RE.test(String(migrated[ST] ?? ""))) {
+          const styleMap = {
+            "只换人物(保留原场景)": "AICG3D换人提示词格式",
+            "只换场景(保留原人物)": "AICG3D换景提示词格式",
+            "换人+换场景": "AICG3D换人换景提示词格式",
+          };
+          migrated[ST] = styleMap[migrated[MD]] || "AICG3D换人换景提示词格式";
+        }
+      }
+    } catch (e) { /* 迁移失败也照常载入 */ }
     origConfigure3?.apply(this, arguments);
+    // 这个前端是先按 widgets_values 填控件、再走 onConfigure，所以迁移后的值必须再回写一次
+    if (migrated) {
+      try { this.__csrApplyValues?.(migrated); } catch (e) {}
+    }
+    // widgets_values 已迁移，但控件 value 可能在 apply 时先被写成旧文案，这里再纠一次
+    try {
+      const pmW = (this.widgets || []).find((w) => w?.name === "prompt_mode");
+      const PM_OLD2 = { "自动模板(推荐)": "自动模板(不推荐)", "自定义提示词": "自定义提示词(推荐)" };
+      if (pmW && PM_OLD2[String(pmW.value)]) {
+        pmW.value = PM_OLD2[String(pmW.value)];
+      }
+    } catch (e) { /* 纠名失败照常载入 */ }
     const n = this;
     [30, 200, 600, 1200].forEach((t) => setTimeout(() => {
       try { n.__csrPromptRefresh?.(); } catch (e) {}
+      try { n.__csrSettingsApply?.(); } catch (e) {}
     }, t));
   };
 }
@@ -855,11 +1247,18 @@ function setupSynthStage(nodeType) {
     const en = find("rvsr_enable");
     if (!en) return;
     const extras = ["rvsr_model", "rvsr_vae", "rvsr_detail"].map(find).filter(Boolean);
+    // 「分块解码」关掉时，把四个分块参数一起折叠，节点上只留这一条开关
+    const tiled = find("decode_tiled");
+    const tileExtras = ["tile_size", "overlap", "temporal_size", "temporal_overlap"].map(find).filter(Boolean);
+    const boolOf = (v) => v === true || v === 1 || String(v).toLowerCase() === "true";
     let resizing = false;
     function apply() {
-      const v = en.value;
-      const on = v === true || v === 1 || String(v).toLowerCase() === "true";
+      const on = boolOf(en.value);
       for (const w of extras) w.hidden = !on;
+      if (tiled) {
+        const t = boolOf(tiled.value);
+        for (const w of tileExtras) w.hidden = !t;
+      }
       if (resizing) return;
       resizing = true;
       requestAnimationFrame(() => {
@@ -875,6 +1274,13 @@ function setupSynthStage(nodeType) {
       origCb?.apply(this, args);
       apply();
     };
+    const origTiledCb = tiled ? tiled.callback : null;
+    if (tiled) {
+      tiled.callback = function (...args) {
+        origTiledCb?.apply(this, args);
+        apply();
+      };
+    }
     const origConfigure = node.onConfigure;
     node.onConfigure = function (...args) {
       origConfigure?.apply(this, args);
@@ -906,7 +1312,248 @@ const MODEL_CSS = `
 .csr1-tog { width:22px; height:22px; border-radius:50%; border:1px solid #435066; background:#242b36; cursor:pointer; padding:0; font-size:10px; line-height:1; color:#d8e2f0; }
 .csr1-tog.on { border-color:#4e8c6f; background:#2e5745; }
 .csr1-note { color:#8393ab; font-size:10px; }
+.csr1-pick { display:flex; align-items:center; gap:6px; height:26px; border:1px solid #3e4a5f; border-radius:5px; background:#171c24; color:#e5edf8; font-size:11px; padding:0 6px; min-width:0; width:100%; box-sizing:border-box; cursor:pointer; text-align:left; }
+.csr1-pick:hover { border-color:#628dd0; }
+.csr1-pick.empty .csr1-pick-name { color:#8ea3c2; }
+.csr1-pick-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.csr1-pick-ico { flex:none; color:#8ea3c2; font-size:9px; }
+.csr1-pop { position:fixed; z-index:100000; display:flex; flex-direction:column; background:#141a22; border:1px solid #3e4a5f; border-radius:7px; box-shadow:0 14px 36px rgba(0,0,0,.55); overflow:hidden; }
+.csr1-pop-search { margin:6px; height:26px; border:1px solid #3e4a5f; border-radius:5px; background:#171c24; color:#e5edf8; font-size:11px; padding:0 8px; box-sizing:border-box; flex:none; }
+.csr1-pop-search:focus { outline:none; border-color:#628dd0; }
+.csr1-flist { overflow:auto; padding-bottom:6px; }
+.csr1-frow { display:flex; align-items:center; gap:5px; min-height:24px; padding:0 8px; font-size:11px; color:#dfe7f3; cursor:pointer; }
+.csr1-frow:hover { background:#22303f; }
+.csr1-frow.on { background:#2c4463; color:#fff; }
+.csr1-frow.dir { color:#a9c0e0; }
+.csr1-fchev { flex:none; width:10px; color:#7f93ae; font-size:9px; }
+.csr1-fname { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.csr1-fcount { flex:none; color:#78899f; font-size:10px; }
+.csr1-fpath { flex:none; max-width:52%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#78899f; font-size:9px; }
+.csr1-frow.none { color:#8ea3c2; }
+.csr1-fempty { padding:8px; color:#78899f; font-size:11px; }
 `;
+
+function splitModelPath(v) {
+  return String(v).split(/[\\/]+/).filter((s) => s.length);
+}
+
+/** 按文件夹分组的模型选择器（替代原生 select：原生下拉几百条没法找）。 */
+function createGroupedPicker(cfg) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "csr1-pick";
+  const cap = document.createElement("span");
+  cap.className = "csr1-pick-name";
+  const ico = document.createElement("span");
+  ico.className = "csr1-pick-ico";
+  ico.textContent = "▾";
+  btn.append(cap, ico);
+
+  let pop = null;
+  let listBox = null;
+  let query = "";
+  const expanded = new Set();
+
+  const close = () => {
+    if (!pop) return;
+    pop.remove();
+    pop = null;
+    listBox = null;
+    document.removeEventListener("pointerdown", onDocDown, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  const onKey = (e) => {
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    close();
+  };
+  const onDocDown = (e) => {
+    if (!pop) return;
+    if (pop.contains(e.target) || btn.contains(e.target)) return;
+    close();
+  };
+
+  const pick = (v) => {
+    try { cfg.onPick(v); } catch (e) { console.warn("[AICG3D-CSR] 模型选择写入失败", e); }
+    close();
+  };
+
+  const countFiles = (node) => {
+    let n = node.files.length;
+    for (const c of node.dirs.values()) n += countFiles(c);
+    return n;
+  };
+
+  const makeTree = (list) => {
+    const root = { dirs: new Map(), files: [], path: "" };
+    for (const v of list) {
+      const parts = splitModelPath(v);
+      const name = parts.pop();
+      let cur = root;
+      let acc = "";
+      for (const d of parts) {
+        acc = acc ? acc + "\\" + d : d;
+        if (!cur.dirs.has(d)) cur.dirs.set(d, { dirs: new Map(), files: [], path: acc });
+        cur = cur.dirs.get(d);
+      }
+      cur.files.push({ name, full: String(v) });
+    }
+    return root;
+  };
+
+  const makeRow = (cls, text) => {
+    const row = document.createElement("div");
+    row.className = cls;
+    if (text != null) row.textContent = text;
+    return row;
+  };
+
+  const renderList = () => {
+    if (!listBox) return;
+    const cur = cfg.value();
+    const all = (cfg.options() || []).filter((v) => v != null && String(v) !== "none").map(String);
+    listBox.replaceChildren();
+
+    if (cfg.noneLabel) {
+      const noneRow = makeRow("csr1-frow none" + (cur === "none" ? " on" : ""), cfg.noneLabel);
+      noneRow.onclick = () => pick("none");
+      listBox.append(noneRow);
+    }
+
+    if (query) {
+      const q = query.toLowerCase();
+      const hits = all.filter((v) => v.toLowerCase().includes(q));
+      if (!hits.length) {
+        listBox.append(makeRow("csr1-fempty", "没有匹配的模型"));
+        return;
+      }
+      for (const v of hits) {
+        const parts = splitModelPath(v);
+        const name = parts.pop();
+        const row = makeRow("csr1-frow file" + (v === cur ? " on" : ""));
+        const nm = document.createElement("span");
+        nm.className = "csr1-fname";
+        nm.textContent = name;
+        row.append(nm);
+        if (parts.length) {
+          const fp = document.createElement("span");
+          fp.className = "csr1-fpath";
+          fp.textContent = parts.join(" / ");
+          row.append(fp);
+        }
+        row.title = v;
+        row.onclick = () => pick(v);
+        listBox.append(row);
+      }
+      return;
+    }
+
+    const walk = (node, depth) => {
+      const dirs = [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"));
+      const files = node.files.slice().sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+      for (const [dname, child] of dirs) {
+        const open = expanded.has(child.path);
+        const row = makeRow("csr1-frow dir" + (open ? " open" : ""));
+        row.style.paddingLeft = 8 + depth * 12 + "px";
+        const ch = document.createElement("span");
+        ch.className = "csr1-fchev";
+        ch.textContent = open ? "▾" : "▸";
+        const nm = document.createElement("span");
+        nm.className = "csr1-fname";
+        nm.textContent = dname;
+        const ct = document.createElement("span");
+        ct.className = "csr1-fcount";
+        ct.textContent = countFiles(child);
+        row.append(ch, nm, ct);
+        row.onclick = () => {
+          if (open) expanded.delete(child.path);
+          else expanded.add(child.path);
+          renderList();
+        };
+        listBox.append(row);
+        if (open) walk(child, depth + 1);
+      }
+      for (const f of files) {
+        const row = makeRow("csr1-frow file" + (f.full === cur ? " on" : ""));
+        row.style.paddingLeft = 8 + depth * 12 + 10 + "px";
+        const nm = document.createElement("span");
+        nm.className = "csr1-fname";
+        nm.textContent = f.name;
+        row.append(nm);
+        row.title = f.full;
+        row.onclick = () => pick(f.full);
+        listBox.append(row);
+      }
+    };
+    walk(makeTree(all), 0);
+  };
+
+  const open = () => {
+    query = "";
+    const cur = cfg.value();
+    if (cur && cur !== "none") {
+      const parts = splitModelPath(cur);
+      parts.pop();
+      let acc = "";
+      for (const p of parts) {
+        acc = acc ? acc + "\\" + p : p;
+        expanded.add(acc);
+      }
+    }
+
+    pop = document.createElement("div");
+    pop.className = "csr1-pop";
+    const search = document.createElement("input");
+    search.className = "csr1-pop-search";
+    search.placeholder = "搜索模型名或文件夹…";
+    search.oninput = () => {
+      query = search.value.trim();
+      renderList();
+    };
+    listBox = document.createElement("div");
+    listBox.className = "csr1-flist";
+    pop.append(search, listBox);
+    for (const ev of ["pointerdown", "mousedown", "wheel", "touchstart"]) {
+      pop.addEventListener(ev, (e) => e.stopPropagation());
+    }
+    document.body.append(pop);
+
+    const r = btn.getBoundingClientRect();
+    const w = Math.min(400, Math.max(280, r.width * 1.8));
+    pop.style.width = w + "px";
+    pop.style.left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - w - 8)) + "px";
+    const avail = window.innerHeight * 0.62;
+    if (r.bottom + 120 > window.innerHeight && r.top > window.innerHeight - r.bottom) {
+      pop.style.bottom = window.innerHeight - r.top + 4 + "px";
+    } else {
+      pop.style.top = r.bottom + 4 + "px";
+      pop.style.maxHeight = avail + "px";
+    }
+
+    renderList();
+    try { search.focus({ preventScroll: true }); } catch (e) {}
+    document.addEventListener("pointerdown", onDocDown, true);
+    document.addEventListener("keydown", onKey, true);
+  };
+
+  const sync = () => {
+    const cur = cfg.value();
+    const none = !cur || cur === "none";
+    const parts = none ? [] : splitModelPath(cur);
+    const name = none ? (cfg.placeholder || "（不使用）") : parts.pop();
+    cap.textContent = name;
+    btn.title = none ? "" : cur;
+    btn.classList.toggle("empty", none);
+    if (pop) renderList();
+  };
+
+  btn.onclick = () => {
+    if (pop) close();
+    else open();
+  };
+  sync();
+  return { el: btn, sync };
+}
 
 function setupModelStage(nodeType) {
   const origCreated = nodeType.prototype.onNodeCreated;
@@ -968,8 +1615,23 @@ function setupModelStage(nodeType) {
       const num = document.createElement("span");
       num.className = "csr1-num";
       num.textContent = String(rec.i);
-      const sel = document.createElement("select");
-      sel.className = "csr1-sel";
+      const sel = createGroupedPicker({
+        options: () => {
+          const list = ["none", ...loraOptions()];
+          const cur = String(rec.name.value ?? "none");
+          if (cur !== "none" && !list.includes(cur)) list.push(cur);
+          return list;
+        },
+        value: () => String(rec.name.value ?? "none"),
+        noneLabel: "（不使用）",
+        placeholder: "（不使用）",
+        onPick: (v) => {
+          setVal(rec.name, v);
+          setVal(rec.enabled, v !== "none");
+          sync();
+        },
+      });
+      const selBtn = sel.el;
       const str = document.createElement("input");
       str.className = "csr1-str";
       str.type = "number";
@@ -980,37 +1642,22 @@ function setupModelStage(nodeType) {
       tog.className = "csr1-tog";
       tog.type = "button";
       tog.textContent = "✓";
-      row.append(num, sel, str, tog);
+      row.append(num, selBtn, str, tog);
       rowsBox.append(row);
 
       const isEnabled = () => boolOf(rec.enabled.value);
       const sync = () => {
         const cur = String(rec.name.value ?? "none");
-        const list = ["none", ...loraOptions()];
-        if (cur !== "none" && !list.includes(cur)) list.push(cur);
-        sel.replaceChildren();
-        for (const item of list) {
-          const opt = document.createElement("option");
-          opt.value = item;
-          opt.textContent = item === "none" ? "（不使用）" : item;
-          sel.append(opt);
-        }
-        sel.value = cur;
+        sel.sync();
         str.value = Number(rec.strength?.value ?? 1).toFixed(2);
         const on = isEnabled() && cur !== "none";
         tog.classList.toggle("on", on);
         tog.title = on ? "已启用，点击停用（配置保留）" : "已停用，点击启用";
         str.disabled = !on;
       };
-      sel.onchange = () => {
-        const v = sel.value || "none";
-        setVal(rec.name, v);
-        setVal(rec.enabled, v !== "none");
-        sync();
-      };
       str.onchange = () => setVal(rec.strength, Number(str.value) || 0);
       tog.onclick = () => {
-        if (String(rec.name.value ?? "none") === "none") { sel.focus(); return; }
+        if (String(rec.name.value ?? "none") === "none") { selBtn.focus(); return; }
         setVal(rec.enabled, !isEnabled());
         sync();
       };
@@ -1029,12 +1676,68 @@ function setupModelStage(nodeType) {
     });
     node.__csrLoraSync = () => { try { for (const r of rows) r.sync(); } catch (e) {} };
     node.__csrLoraSync();
+
+    // 面板必须始终反映节点里的真实值：不同前端版本触发钩子的时机不一样，
+    // 所以再加一道「值一变就刷新」的轻量巡检，避免载入工作流后面板停在默认值。
+    let lastSig = "";
+    const sigOf = () => recs.map((r) => [
+      String(r.name?.value ?? ""),
+      String(r.strength?.value ?? ""),
+      String(r.enabled?.value ?? ""),
+    ].join("|")).join(";");
+    const tick = () => {
+      try {
+        const sig = sigOf();
+        if (sig !== lastSig) {
+          lastSig = sig;
+          for (const r of rows) r.sync();
+        }
+      } catch (e) {}
+      setTimeout(tick, 400);
+    };
+    lastSig = sigOf();
+    setTimeout(tick, 400);
+  };
+
+  // 载入存档时，把 widgets_values_named 里的 lora_* 直接写回 widget，
+  // 不完全依赖前端的通用恢复流程（个别版本会漏掉这几个字段）。
+  const applySavedLora = (node, info) => {
+    const ws = node.widgets || [];
+    const named = info && info.widgets_values_named;
+    const arr = info && info.widgets_values;
+    const isLora = (w) => w && typeof w.name === "string" && w.name.indexOf("lora_") === 0;
+    if (named && typeof named === "object") {
+      for (const w of ws) {
+        if (isLora(w) && Object.prototype.hasOwnProperty.call(named, w.name)) {
+          const v = named[w.name];
+          if (v !== undefined && v !== null) w.value = v;
+        }
+      }
+    } else if (Array.isArray(arr)) {
+      for (let i = 0; i < ws.length && i < arr.length; i++) {
+        if (isLora(ws[i])) ws[i].value = arr[i];
+      }
+    }
+  };
+
+  const origOnConfigure = nodeType.prototype.onConfigure;
+  nodeType.prototype.onConfigure = function (info) {
+    const result = origOnConfigure?.apply(this, arguments);
+    try { applySavedLora(this, info); } catch (e) {}
+    const node = this;
+    try { node.__csrLoraSync?.(); } catch (e) {}
+    setTimeout(() => { try { node.__csrLoraSync?.(); } catch (e) {} }, 0);
+    setTimeout(() => { try { node.__csrLoraSync?.(); } catch (e) {} }, 120);
+    setTimeout(() => { try { node.__csrLoraSync?.(); } catch (e) {} }, 400);
+    return result;
   };
 
   const origAfterConfigure = nodeType.prototype.onAfterConfigure;
   nodeType.prototype.onAfterConfigure = function (...args) {
     const result = origAfterConfigure?.apply(this, args);
-    setTimeout(() => this.__csrLoraSync?.(), 0);
+    const node = this;
+    setTimeout(() => { try { node.__csrLoraSync?.(); } catch (e) {} }, 0);
+    setTimeout(() => { try { node.__csrLoraSync?.(); } catch (e) {} }, 200);
     return result;
   };
 }

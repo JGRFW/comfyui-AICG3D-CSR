@@ -1,3 +1,5 @@
+<img width="1792" height="1344" alt="56+" src="https://github.com/user-attachments/assets/3db0e707-7dbb-4c31-9bf0-a2ac2b0d116c" />
+
 # comfyui-AICG3D-CSR · H3 人物 / 场景替换（单链五节点）
 
 把一段现成视频里的**人物**换成新角色、**场景**换成新环境，动作、运镜、节奏原样保留。
